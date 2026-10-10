@@ -33,13 +33,13 @@ zip = "2"
 flate2 = "1"
 tar = "0.4"
 openssl = { version = "0.10", features = ["vendored"], optional = true }
-symbi-runtime = { version = "1.9.1", default-features = false }
+symbi-runtime = { version = "1.21.1", default-features = false }
 async-trait = "0.1"
+tempfile = "3"
 
 [features]
 vendored-openssl = ["openssl"]
 
 [dev-dependencies]
-tempfile = "3"
 wiremock = "0.6"
 tokio-test = "0.4"

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,8 +12,6 @@ use phalus::config::PhalusConfig;
 use phalus::manifest;
 use phalus::pipeline::{filter_packages, run_package, PipelineConfig};
 use phalus::scan::{format_report, run_scan, ScanOptions};
-use phalus::validator::license_check;
-use phalus::validator::similarity;
 use phalus::{store, Ecosystem, PackageRef, ValidationReport, Verdict};
 
 #[derive(Parser)]
@@ -54,7 +51,7 @@ enum Commands {
         exclude: Option<Vec<String>>,
         #[arg(long)]
         target_lang: Option<String>,
-        #[arg(long, default_value = "context")]
+        #[arg(long, default_value = "process")]
         isolation: String,
         #[arg(long, default_value_t = 0.70)]
         similarity_threshold: f64,
@@ -80,7 +77,7 @@ enum Commands {
         output: PathBuf,
         #[arg(long)]
         target_lang: Option<String>,
-        #[arg(long, default_value = "context")]
+        #[arg(long, default_value = "process")]
         isolation: String,
         #[arg(long, default_value_t = 0.70)]
         similarity_threshold: f64,
@@ -110,7 +107,7 @@ enum Commands {
         output: PathBuf,
         #[arg(long)]
         target_lang: Option<String>,
-        #[arg(long, default_value = "context")]
+        #[arg(long, default_value = "process")]
         isolation: String,
         #[arg(long, default_value_t = 0.70)]
         similarity_threshold: f64,
@@ -148,6 +145,18 @@ enum Commands {
         /// Save the scan result to ~/.phalus/scans/
         #[arg(long)]
         save: bool,
+    },
+    /// Internal entry point used for the isolated Agent B process.
+    #[command(hide = true, name = "agent-b-worker")]
+    AgentBWorker {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        api_key_file: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        response: PathBuf,
     },
 }
 
@@ -386,27 +395,28 @@ async fn cmd_build(csp_path: PathBuf, config: PipelineConfig) -> Result<()> {
     let audit_logger = AuditLogger::new(audit_path)?;
     let audit = Arc::new(Mutex::new(audit_logger));
 
-    // Firewall crossing (the CSP is already on disk, but we still log the event)
-    let container_cfg = phalus::firewall::ContainerConfig {
-        image: app_config.isolation.docker_image.clone(),
-        memory_limit: app_config.isolation.memory_limit.clone(),
-        cpu_limit: app_config.isolation.cpu_limit.clone(),
-        timeout_secs: app_config.isolation.timeout_secs,
-        network_mode: app_config.isolation.network_mode.clone(),
-        pids_limit: app_config.isolation.pids_limit,
-    };
-    let (csp, fw_event) =
-        phalus::firewall::cross_firewall(csp, &config.isolation_mode, &container_cfg).await;
-    if let Err(e) = audit.lock().await.log(fw_event) {
-        tracing::error!("audit log failure: {}", e);
-    }
-
-    // Run Agent B
+    // Run Agent B across the selected boundary.
     let target_lang = phalus::pipeline::resolve_target_lang(&config.target_lang);
-
-    let implementation =
-        phalus::pipeline::run_agent_b(&csp, &config.license, &target_lang, &app_config, &audit)
-            .await?;
+    let (implementation, firewall_event) = phalus::agents::agent_b_worker::run_isolated(
+        &csp,
+        &config.license,
+        &target_lang,
+        &app_config,
+        &config.isolation_mode,
+        &config.output_dir,
+    )
+    .await?;
+    audit.lock().await.log(firewall_event)?;
+    phalus::pipeline::log_implementation_generated(
+        &csp,
+        &implementation,
+        &config.license,
+        &target_lang,
+        &app_config,
+        &config.output_dir,
+        &audit,
+    )
+    .await;
 
     // Write output
     phalus::pipeline::write_implementation_to_disk(&implementation, &config.output_dir)?;
@@ -535,6 +545,7 @@ async fn cmd_validate(output_dir: PathBuf, similarity_threshold: f64) -> Result<
     }
 
     let mut any_fail = false;
+    let mut reports_seen = 0usize;
 
     if let Ok(entries) = std::fs::read_dir(&output_dir) {
         for entry in entries.flatten() {
@@ -547,16 +558,35 @@ async fn cmd_validate(output_dir: PathBuf, similarity_threshold: f64) -> Result<
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
 
-            // Read all generated files
-            let mut files = HashMap::new();
-            collect_files(&path, &path, &mut files)?;
+            let validation_path = path.join("validation.json");
+            let report = match std::fs::read_to_string(&validation_path)
+                .with_context(|| format!("read {}", validation_path.display()))
+                .and_then(|content| {
+                    serde_json::from_str::<ValidationReport>(&content)
+                        .with_context(|| format!("parse {}", validation_path.display()))
+                }) {
+                Ok(report) => report,
+                Err(error) => {
+                    any_fail = true;
+                    println!(
+                        "FAIL {} (missing or invalid validation evidence: {})",
+                        pkg_name, error
+                    );
+                    continue;
+                }
+            };
+            reports_seen += 1;
 
-            let license_ok = license_check::check_license_file(&files);
-            let all_code: String = files.values().cloned().collect();
-
-            let sim = similarity::compute_similarity("", &all_code, &[], &[], similarity_threshold);
-
-            let pass = sim.overall_score <= similarity_threshold && license_ok;
+            // The validate command can safely apply a different similarity threshold to the
+            // recorded score, but it cannot reconstruct source evidence or rerun untrusted code.
+            // Preserve every non-similarity failure from the original validation run.
+            let non_similarity_failures = report.failure_reasons.iter().any(|reason| {
+                !reason.starts_with("similarity ")
+                    && reason != "original source was unavailable; similarity was not checked"
+            });
+            let similarity_ok = report.similarity_checked
+                && report.similarity.overall_score <= similarity_threshold;
+            let pass = similarity_ok && report.license_ok && !non_similarity_failures;
             let status = if pass { "PASS" } else { "FAIL" };
             if !pass {
                 any_fail = true;
@@ -566,42 +596,21 @@ async fn cmd_validate(output_dir: PathBuf, similarity_threshold: f64) -> Result<
                 "{} {} (similarity: {:.4}, license: {})",
                 status,
                 pkg_name,
-                sim.overall_score,
-                if license_ok { "ok" } else { "missing" }
+                report.similarity.overall_score,
+                if report.license_ok { "ok" } else { "missing" }
             );
         }
     }
 
+    if reports_seen == 0 {
+        anyhow::bail!(
+            "no valid validation reports found in {}",
+            output_dir.display()
+        );
+    }
+
     if any_fail {
         std::process::exit(1);
-    }
-    Ok(())
-}
-
-fn collect_files(
-    base: &std::path::Path,
-    dir: &std::path::Path,
-    files: &mut HashMap<String, String>,
-) -> Result<()> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                // Skip .cleanroom directory
-                if path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                {
-                    continue;
-                }
-                collect_files(base, &path, files)?;
-            } else {
-                let relative = path.strip_prefix(base).unwrap_or(&path);
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    files.insert(relative.to_string_lossy().to_string(), content);
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -789,5 +798,15 @@ async fn main() -> Result<()> {
             output,
             save,
         } => cmd_scan(path, offline, concurrency, &output, save).await,
+
+        Commands::AgentBWorker {
+            request,
+            api_key_file,
+            output,
+            response,
+        } => {
+            phalus::agents::agent_b_worker::run_worker(&request, &api_key_file, &output, &response)
+                .await
+        }
     }
 }

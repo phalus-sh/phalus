@@ -18,7 +18,7 @@ No accounts. No payments. No SaaS. Your machine, your API keys, your output.
 
 - **Full audit trail**
 
-    Every pipeline step is recorded in an append-only JSONL file with SHA-256 checksums. The entire log is hashed on completion for tamper detection.
+    Every pipeline step is recorded in a SHA-256 hash-chained JSONL log. Agent B also emits an Ed25519-signed Symbiont journal whose hash is committed into the top-level audit trail.
 
 - **Multi-ecosystem**
 

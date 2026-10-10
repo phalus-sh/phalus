@@ -118,7 +118,7 @@ Start a clean room job. The job runs asynchronously in the background. The respo
 {
   "manifest_content": "<raw manifest text>",
   "license": "mit",
-  "isolation": "context"
+  "isolation": "process"
 }
 ```
 
@@ -126,7 +126,7 @@ Start a clean room job. The job runs asynchronously in the background. The respo
 |-------|------|----------|---------|-------------|
 | `manifest_content` | string | Yes | — | Raw manifest text (same format as `/api/manifest/parse`) |
 | `license` | string | No | `mit` | SPDX license identifier for generated code. Options: `mit`, `apache-2.0`, `bsd-2`, `bsd-3`, `isc`, `unlicense`, `cc0` |
-| `isolation` | string | No | `context` | Isolation mode: `context`, `process`, `container` |
+| `isolation` | string | No | `process` | Isolation mode: `process`, `container`, or explicitly enabled unsafe `context` |
 
 ### Response `200 OK`
 
@@ -388,7 +388,7 @@ An array of audit log entries where the event's `package` field contains the giv
       "package": "lodash@4.17.21",
       "documents_transferred": ["01-overview.json", "02-api-surface.json"],
       "sha256_checksums": {"01-overview.json": "c1d2e3f4..."},
-      "isolation_mode": "context",
+      "isolation_mode": "process",
       "source_code_accessed": false
     }
   }

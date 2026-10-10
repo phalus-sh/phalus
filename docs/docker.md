@@ -76,7 +76,7 @@ All `PHALUS_*` environment variables are supported. The most commonly needed one
 | `PHALUS_LLM__AGENT_B_API_KEY` | API key for Agent B (required) |
 | `PHALUS_LLM__AGENT_A_MODEL` | Override Agent A model |
 | `PHALUS_LLM__AGENT_B_MODEL` | Override Agent B model |
-| `PHALUS_ISOLATION__MODE` | Isolation mode: `context`, `process`, `container` |
+| `PHALUS_ISOLATION__MODE` | Isolation mode: `process` (default), `container`, or unsafe `context` |
 | `PHALUS_DOC_FETCHER__GITHUB_TOKEN` | GitHub token for higher rate limits |
 
 See [Configuration](configuration.md#environment-variable-overrides) for the full list.

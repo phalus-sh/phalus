@@ -95,7 +95,7 @@ phalus run <MANIFEST> [OPTIONS]
 | `--only <pkg1,pkg2,...>` | — | Process only these packages |
 | `--exclude <pkg1,pkg2,...>` | — | Skip these packages |
 | `--target-lang <lang>` | Same as source | Reimplement in a different language: `rust`, `go`, `python`, `typescript` |
-| `--isolation <mode>` | `context` | Isolation strategy: `context`, `process`, `container` |
+| `--isolation <mode>` | `process` | Isolation strategy: `process`, `container`, or explicitly enabled unsafe `context` |
 | `--similarity-threshold <f>` | `0.70` | Similarity score above which a package is flagged as FAIL |
 | `--concurrency <n>` | `3` | Number of packages to process in parallel |
 | `--dry-run` | false | Run Agent A only — produce CSP specs, skip Agent B and validation. Use with [`build`](#build) for a split workflow. |
@@ -163,7 +163,7 @@ Supported ecosystems: `npm`, `pypi`, `crates`, `go`.
 | `--license-file <path>` | — | Path to a file containing full license text (overrides `--license`) |
 | `--output <dir>` | `./phalus-output` | Output directory |
 | `--target-lang <lang>` | Same as source | Target language: `rust`, `go`, `python`, `typescript` |
-| `--isolation <mode>` | `context` | Isolation mode: `context`, `process`, `container` |
+| `--isolation <mode>` | `process` | Isolation mode: `process`, `container`, or explicitly enabled unsafe `context` |
 | `--similarity-threshold <f>` | `0.70` | Similarity threshold |
 | `--verbose` | false | Enable verbose logging |
 
@@ -209,7 +209,7 @@ phalus build <CSP> [OPTIONS]
 | `--license-file <path>` | — | Path to a file containing full license text (overrides `--license`) |
 | `--output <dir>` | `./phalus-output` | Output directory |
 | `--target-lang <lang>` | Same as source | Target language: `rust`, `go`, `python`, `typescript` |
-| `--isolation <mode>` | `context` | Isolation mode: `context`, `process`, `container` |
+| `--isolation <mode>` | `process` | Isolation mode: `process`, `container`, or explicitly enabled unsafe `context` |
 | `--similarity-threshold <f>` | `0.70` | Similarity threshold |
 | `--verbose` | false | Enable verbose logging |
 
@@ -397,7 +397,7 @@ phalus inspect ./phalus-output --audit
 
 ## validate
 
-Re-run the validation stage on an existing output directory without regenerating any code. Useful for checking outputs against a different similarity threshold, or after manually reviewing generated files.
+Re-evaluate the recorded `validation.json` evidence in an existing output directory without regenerating or executing code. This is useful for applying a different similarity threshold. Missing, legacy, or incomplete evidence fails closed; the command does not reconstruct missing source comparisons or rerun syntax checks and tests.
 
 ```
 phalus validate <OUTPUT_DIR> [OPTIONS]
@@ -470,7 +470,8 @@ agent_b_api_key = "***"
 agent_b_base_url = ""
 
 [isolation]
-mode = "context"
+mode = "process"
+allow_unsafe_context = false
 
 [limits]
 max_packages_per_job = 50

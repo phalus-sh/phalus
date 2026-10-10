@@ -6,17 +6,26 @@ The audit trail is the primary legal evidence that a PHALUS run followed the cle
 
 ## Format
 
-Audit records are written to `<output-dir>/audit.jsonl` in JSON Lines format — one JSON object per line, appended in order.
+Audit records are written to `<output-dir>/audit.jsonl` in JSON Lines format.
+Every record commits to the previous record and to its own canonical payload,
+forming a SHA-256 hash chain. `AuditLogger::verify` rejects edits, deletion,
+reordering, duplicated sequence numbers, and broken links.
 
-Each entry has three top-level fields:
+Each entry has these top-level fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `version` | integer | Audit-chain format version |
+| `run_id` | string | UUID of the process that appended the entry |
 | `timestamp` | string | RFC 3339 UTC timestamp |
 | `seq` | integer | Monotonically increasing sequence number starting at 0 |
+| `previous_hash` | string | SHA-256 hash of the preceding entry, or 64 zeroes for the first entry |
 | `event` | object | Event-specific payload; always includes a `type` field |
+| `entry_hash` | string | SHA-256 hash of this entry's canonical payload |
 
 The `type` field uses snake_case and identifies one of the ten event types listed below.
+For readability, the event examples below omit `version`, `run_id`,
+`previous_hash`, and `entry_hash`; real records always contain them.
 
 ---
 
@@ -117,7 +126,7 @@ Emitted after Agent A produces the CSP specification. Records a content hash for
 | `document_hashes` | SHA-256 hex digest of each CSP document content |
 | `model` | Model identifier used for the API call |
 | `prompt_hash` | SHA-256 hex digest of the full prompt sent to Agent A |
-| `symbiont_journal_hash` | Reserved for future Symbiont Journal integration; `null` currently |
+| `symbiont_journal_hash` | `null` for Agent A's direct provider call; Agent B's `implementation_generated` event contains the protected journal hash |
 
 ---
 
@@ -169,7 +178,7 @@ Emitted when the CSP documents are handed from Agent A to Agent B. This is the c
       "01-overview.json": "c1d2e3f4...",
       "02-api-surface.json": "a5b6c7d8..."
     },
-    "isolation_mode": "context",
+    "isolation_mode": "process",
     "source_code_accessed": false
   }
 }
@@ -195,10 +204,18 @@ Emitted after Agent B produces the implementation. Records a SHA-256 hash for ea
     },
     "model": "claude-sonnet-4-6",
     "prompt_hash": "a3b4c5d6...",
-    "symbiont_journal_hash": null
+    "symbiont_journal_hash": "9c0d1e2f..."
   }
 }
 ```
+
+Agent B's detailed ORGA events are stored separately in a Symbiont 1.21
+protected journal under `<package>/.symbiont/governed/`. Each record is
+Ed25519-signed and hash-chained. The public verification key and relative
+journal path are recorded in `<package>/.cleanroom/symbiont-audit.json`; the
+top-level `implementation_generated` event binds the journal's SHA-256 hash
+into the PHALUS audit chain. The private signing key is never included in an
+implementation or audit event.
 
 ---
 
@@ -232,10 +249,14 @@ Emitted after all validation checks complete for a package.
   "event": {
     "type": "validation_completed",
     "package": "lodash@4.17.21",
+    "syntax_checked": true,
     "syntax_ok": true,
+    "tests_executed": true,
     "tests_passed": 12,
     "tests_failed": 0,
+    "api_coverage": 1.0,
     "similarity_score": 0.2800,
+    "failure_reasons": [],
     "verdict": "pass"
   }
 }

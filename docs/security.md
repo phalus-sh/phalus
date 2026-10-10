@@ -74,7 +74,12 @@ See [Docker](docker.md) for guidance on file ownership when using volume mounts.
 
 ## Audit Trail Integrity
 
-The audit log is append-only during a run. When the job completes, `finalize()` computes a SHA-256 hash of the entire log file and records it in the `job_completed` event. This hash can be recomputed at any time to detect post-completion modifications.
+The audit log is SHA-256 hash-chained with continuous sequence numbers.
+`AuditLogger::verify` checks every entry before finalization, so edits,
+deletion, insertion, or reordering are detected. Agent B also uses Symbiont's
+Ed25519-signed protected per-run journal; its journal hash is committed by the
+top-level `implementation_generated` event. A final whole-file SHA-256 remains
+available as a convenient external anchor.
 
 PHALUS does not use a cryptographically linked ledger or external timestamping service in the current implementation. The audit trail is therefore self-asserted: it proves the sequence of events as recorded by PHALUS, but does not provide an externally verifiable timestamp. Future versions may integrate with an external attestation mechanism.
 

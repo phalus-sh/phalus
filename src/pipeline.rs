@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, Mutex};
@@ -15,7 +15,6 @@ use crate::cache::CspCache;
 use crate::config::PhalusConfig;
 use crate::docs::docs_site;
 use crate::docs::github::GitHubFetcher;
-use crate::firewall;
 use crate::registry::crates::CratesResolver;
 use crate::registry::golang::GoResolver;
 use crate::registry::npm::NpmResolver;
@@ -23,7 +22,7 @@ use crate::registry::pypi::PypiResolver;
 use crate::validator::api_surface::check_api_surface;
 use crate::validator::license_check;
 use crate::validator::similarity;
-use crate::validator::syntax::run_syntax_check;
+use crate::validator::syntax::run_syntax_check_in_docker;
 use crate::{
     CspSpec, Documentation, Ecosystem, Implementation, PackageMetadata, PackageRef, TargetLanguage,
     ValidationReport, Verdict,
@@ -51,7 +50,7 @@ impl Default for PipelineConfig {
             license: "mit".to_string(),
             output_dir: PathBuf::from("./phalus-output"),
             target_lang: None,
-            isolation_mode: "context".to_string(),
+            isolation_mode: "process".to_string(),
             similarity_threshold: 0.70,
             concurrency: 3,
             dry_run: false,
@@ -433,35 +432,12 @@ pub async fn run_package(
         },
     );
 
-    // 4. Firewall crossing
-    let container_cfg = firewall::ContainerConfig {
-        image: app_config.isolation.docker_image.clone(),
-        memory_limit: app_config.isolation.memory_limit.clone(),
-        cpu_limit: app_config.isolation.cpu_limit.clone(),
-        timeout_secs: app_config.isolation.timeout_secs,
-        network_mode: app_config.isolation.network_mode.clone(),
-        pids_limit: app_config.isolation.pids_limit,
-    };
-    let (csp, fw_event) =
-        firewall::cross_firewall(csp, &config.isolation_mode, &container_cfg).await;
-    if let Err(e) = audit.lock().await.log(fw_event) {
-        tracing::error!("audit log failure: {}", e);
-    }
-
-    // Write CSP to disk
+    // 4. Persist the CSP that will be the isolated worker's only package input.
     if let Err(e) = write_csp_to_disk(&csp, &config.output_dir) {
         tracing::warn!("[{}] failed to write CSP: {}", name, e);
     }
 
-    emit_progress(
-        &progress_tx,
-        ProgressEvent::PhaseDone {
-            name: name.clone(),
-            phase: "firewall".to_string(),
-        },
-    );
-
-    // 5. Run Agent B (skip if dry_run)
+    // 5. Run Agent B across the selected boundary (skip if dry_run).
     if config.dry_run {
         tracing::info!("[{}] Dry run - skipping implementation", name);
         return PackageResult {
@@ -484,17 +460,17 @@ pub async fn run_package(
         },
     );
 
-    let implementation = match crate::agents::agent_b_loop::run_agent_b_loop(
+    let (implementation, fw_event) = match crate::agents::agent_b_worker::run_isolated(
         &csp,
         &config.license,
         &target_lang,
         app_config,
+        &config.isolation_mode,
         &config.output_dir,
-        progress_tx.clone(),
     )
     .await
     {
-        Ok(imp) => imp,
+        Ok(result) => result,
         Err(e) => {
             let err_msg = format!("Agent B failed: {}", e);
             emit_progress(
@@ -514,6 +490,26 @@ pub async fn run_package(
             };
         }
     };
+    if let Err(e) = audit.lock().await.log(fw_event) {
+        tracing::error!("audit log failure: {}", e);
+    }
+    log_implementation_generated(
+        &csp,
+        &implementation,
+        &config.license,
+        &target_lang,
+        app_config,
+        &config.output_dir,
+        &audit,
+    )
+    .await;
+    emit_progress(
+        &progress_tx,
+        ProgressEvent::PhaseDone {
+            name: name.clone(),
+            phase: "firewall".to_string(),
+        },
+    );
 
     // 6. Write output to disk (files already written by agent loop, but write_implementation_to_disk
     // also handles validation artifacts — keep it for any files the loop didn't cover)
@@ -545,32 +541,36 @@ pub async fn run_package(
     );
 
     // 6b. Run generated tests if configured
-    let (tests_passed, tests_failed) = if app_config.validation.run_tests {
-        // Try Docker first for sandboxed execution, fall back to local
+    let validation_language = effective_validation_language(&target_lang, &metadata.ecosystem);
+    let (tests_executed, tests_passed, tests_failed) = if app_config.validation.run_tests {
+        // Generated code is untrusted. Docker is the default and host execution
+        // requires an explicit insecure opt-in.
         let result = crate::validator::test_runner::run_tests_in_docker(
-            &implementation.target_language,
+            validation_language,
             &config.output_dir.join(&name),
         )
         .await;
 
-        let result = match result {
-            Some(r) => Some(r),
-            None => {
-                // Fall back to local test runner
-                crate::validator::test_runner::run_generated_tests(
-                    &implementation.target_language,
-                    &config.output_dir.join(&name),
-                )
-                .await
-            }
+        let result = if result.is_none() && app_config.validation.allow_unsafe_local_tests {
+            tracing::warn!(
+                "[{}] Docker tests unavailable; running generated code on the host because allow_unsafe_local_tests=true",
+                name
+            );
+            crate::validator::test_runner::run_generated_tests(
+                validation_language,
+                &config.output_dir.join(&name),
+            )
+            .await
+        } else {
+            result
         };
 
         match result {
-            Some(r) => (r.passed, r.failed),
-            None => (0, 0),
+            Some(r) => (true, r.passed, r.failed),
+            None => (false, 0, 0),
         }
     } else {
-        (0, 0)
+        (false, 0, 0)
     };
 
     // 7. Validate
@@ -616,13 +616,19 @@ pub async fn run_package(
         config.similarity_threshold,
     );
 
-    // Syntax check (skip gracefully if the check tool isn't installed)
-    let syntax_ok = run_syntax_check(
-        &implementation.target_language,
-        &config.output_dir.join(&name),
-    )
-    .await
-    .unwrap_or(true);
+    // A requested syntax check must actually run. Missing tooling is not a pass.
+    let (syntax_checked, syntax_ok) = if !app_config.validation.syntax_check {
+        (false, true)
+    } else {
+        match run_syntax_check_in_docker(validation_language, &config.output_dir.join(&name)).await
+        {
+            Some(ok) => (true, ok),
+            None => {
+                tracing::warn!("[{}] sandboxed syntax check was unavailable", name);
+                (false, false)
+            }
+        }
+    };
 
     // API surface check
     let expected_exports: Vec<String> = csp
@@ -634,7 +640,21 @@ pub async fn run_package(
 
     let api_coverage = check_api_surface(&expected_exports, &generated_code);
 
-    let verdict = if sim.overall_score <= config.similarity_threshold && license_ok && syntax_ok {
+    let failure_reasons = validation_failure_reasons(
+        source_fetched,
+        &sim,
+        license_ok,
+        app_config.validation.syntax_check,
+        syntax_checked,
+        syntax_ok,
+        app_config.validation.run_tests,
+        tests_executed,
+        tests_passed,
+        tests_failed,
+        api_coverage,
+        app_config.validation.min_api_coverage,
+    );
+    let verdict = if failure_reasons.is_empty() {
         Verdict::Pass
     } else {
         Verdict::Fail
@@ -642,12 +662,16 @@ pub async fn run_package(
 
     let validation = ValidationReport {
         package: metadata.clone(),
+        syntax_checked,
         syntax_ok,
+        tests_executed,
         tests_passed,
         tests_failed,
         api_coverage,
         license_ok,
+        similarity_checked: source_fetched,
         similarity: sim,
+        failure_reasons,
         verdict,
     };
 
@@ -667,10 +691,14 @@ pub async fn run_package(
     };
     if let Err(e) = audit.lock().await.log(AuditEvent::ValidationCompleted {
         package: format!("{}@{}", metadata.name, metadata.version),
+        syntax_checked,
         syntax_ok,
+        tests_executed,
         tests_passed: Some(tests_passed),
         tests_failed: Some(tests_failed),
+        api_coverage,
         similarity_score: validation.similarity.overall_score,
+        failure_reasons: validation.failure_reasons.clone(),
         verdict: verdict_str.to_string(),
     }) {
         tracing::error!("audit log failure: {}", e);
@@ -701,6 +729,135 @@ pub async fn run_package(
         error: None,
         validation: Some(validation),
     }
+}
+
+/// Record the generated implementation and bind its signed Symbiont journal
+/// into the top-level audit chain.
+pub async fn log_implementation_generated(
+    csp: &CspSpec,
+    implementation: &Implementation,
+    license: &str,
+    target_lang: &TargetLanguage,
+    config: &PhalusConfig,
+    output_dir: &Path,
+    audit: &Arc<Mutex<AuditLogger>>,
+) {
+    let file_hashes: HashMap<String, String> = implementation
+        .files
+        .iter()
+        .map(|(path, content)| {
+            (
+                path.clone(),
+                format!("{:x}", Sha256::digest(content.as_bytes())),
+            )
+        })
+        .collect();
+    let prompt = builder::build_builder_prompt(csp, license, target_lang);
+    let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
+    let symbiont_journal_hash = hash_symbiont_journal(&output_dir.join(&csp.package_name)).ok();
+
+    if let Err(error) = audit.lock().await.log(AuditEvent::ImplementationGenerated {
+        package: format!("{}@{}", csp.package_name, csp.package_version),
+        file_hashes,
+        model: config.llm.agent_b_model.clone(),
+        prompt_hash,
+        symbiont_journal_hash,
+    }) {
+        tracing::error!("audit log failure: {}", error);
+    }
+}
+
+fn hash_symbiont_journal(package_dir: &Path) -> Result<String> {
+    let reference_path = package_dir.join(".cleanroom").join("symbiont-audit.json");
+    let reference: serde_json::Value = serde_json::from_slice(&std::fs::read(&reference_path)?)?;
+    let relative = reference
+        .get("journal")
+        .and_then(serde_json::Value::as_str)
+        .context("Symbiont audit reference is missing its journal path")?;
+    let relative_path = Path::new(relative);
+    if relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        anyhow::bail!("invalid Symbiont journal path in audit reference");
+    }
+    let canonical_package = package_dir.canonicalize()?;
+    let journal_path = package_dir.join(relative_path).canonicalize()?;
+    if !journal_path.starts_with(&canonical_package) {
+        anyhow::bail!("Symbiont journal escaped the package directory");
+    }
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(journal_path)?)
+    ))
+}
+
+fn effective_validation_language(
+    target_lang: &TargetLanguage,
+    ecosystem: &Ecosystem,
+) -> &'static str {
+    match target_lang {
+        TargetLanguage::Rust => "rust",
+        TargetLanguage::Go => "go",
+        TargetLanguage::Python => "python",
+        TargetLanguage::TypeScript => "typescript",
+        TargetLanguage::Same => match ecosystem {
+            Ecosystem::Npm => "javascript",
+            Ecosystem::PyPI => "python",
+            Ecosystem::Crates => "rust",
+            Ecosystem::Go => "go",
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validation_failure_reasons(
+    similarity_checked: bool,
+    similarity: &crate::SimilarityReport,
+    license_ok: bool,
+    syntax_required: bool,
+    syntax_checked: bool,
+    syntax_ok: bool,
+    tests_required: bool,
+    tests_executed: bool,
+    tests_passed: u32,
+    tests_failed: u32,
+    api_coverage: f64,
+    min_api_coverage: f64,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !similarity_checked {
+        reasons.push("original source was unavailable; similarity was not checked".to_string());
+    } else if similarity.overall_score > similarity.threshold {
+        reasons.push(format!(
+            "similarity {:.3} exceeds threshold {:.3}",
+            similarity.overall_score, similarity.threshold
+        ));
+    }
+    if !license_ok {
+        reasons.push("license file or source headers are missing".to_string());
+    }
+    if syntax_required && !syntax_checked {
+        reasons.push("syntax checker was unavailable".to_string());
+    } else if syntax_required && !syntax_ok {
+        reasons.push("syntax check failed".to_string());
+    }
+    if tests_required && !tests_executed {
+        reasons
+            .push("sandboxed generated tests were unavailable or no tests were found".to_string());
+    } else if tests_required && (tests_failed > 0 || tests_passed == 0) {
+        reasons.push(format!(
+            "generated tests did not pass (passed={tests_passed}, failed={tests_failed})"
+        ));
+    }
+    if api_coverage < min_api_coverage {
+        reasons.push(format!(
+            "API coverage {:.3} is below minimum {:.3}",
+            api_coverage, min_api_coverage
+        ));
+    }
+    reasons
 }
 
 // ---------------------------------------------------------------------------
@@ -861,66 +1018,6 @@ pub async fn run_agent_a(
 }
 
 // ---------------------------------------------------------------------------
-// Helper: run Agent B
-// ---------------------------------------------------------------------------
-
-pub async fn run_agent_b(
-    csp: &crate::CspSpec,
-    license: &str,
-    target_lang: &TargetLanguage,
-    config: &PhalusConfig,
-    audit: &Arc<Mutex<AuditLogger>>,
-) -> Result<crate::Implementation> {
-    let api_key = &config.llm.agent_b_api_key;
-    if api_key.is_empty() {
-        anyhow::bail!("agent_b_api_key not configured. Set PHALUS_LLM__AGENT_B_API_KEY or configure in ~/.phalus/config.toml");
-    }
-
-    let base_url = if config.llm.agent_b_base_url.is_empty() {
-        None
-    } else {
-        Some(config.llm.agent_b_base_url.as_str())
-    };
-    let kind = ProviderKind::parse(&config.llm.agent_b_provider);
-    let provider = LlmProvider::new(
-        api_key,
-        &config.llm.agent_b_model,
-        base_url,
-        config.llm.retry.clone(),
-        kind,
-    );
-
-    let system = builder::system_prompt();
-    let user_prompt = builder::build_builder_prompt(csp, license, target_lang);
-    let prompt_hash = format!("{:x}", Sha256::digest(user_prompt.as_bytes()));
-
-    let response = provider
-        .complete(system, &user_prompt, config.llm.agent_b_max_tokens)
-        .await?;
-    let lang_str = target_lang.to_string();
-    let implementation =
-        builder::parse_implementation_response(&response, &csp.package_name, &lang_str)?;
-
-    let file_hashes: HashMap<String, String> = implementation
-        .files
-        .iter()
-        .map(|(k, v)| (k.clone(), format!("{:x}", Sha256::digest(v.as_bytes()))))
-        .collect();
-
-    if let Err(e) = audit.lock().await.log(AuditEvent::ImplementationGenerated {
-        package: format!("{}@{}", csp.package_name, csp.package_version),
-        file_hashes,
-        model: provider.model().to_string(),
-        prompt_hash,
-        symbiont_journal_hash: None,
-    }) {
-        tracing::error!("audit log failure: {}", e);
-    }
-
-    Ok(implementation)
-}
-
-// ---------------------------------------------------------------------------
 // Helper: extract function names from source code
 // ---------------------------------------------------------------------------
 
@@ -970,14 +1067,15 @@ pub fn extract_export_names(content: &str) -> Vec<String> {
         return Vec::new();
     };
 
-    // Try well-known array keys first.
+    // Try well-known array keys first. Current CSPs describe exports as
+    // objects with a `name` field; older CSPs used plain strings.
     for key in &["functions", "methods", "exports"] {
         if let Some(arr) = value.get(key).and_then(|v| v.as_array()) {
-            let names: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
+            let mut names = Vec::new();
+            collect_export_names(arr, &mut names);
             if !names.is_empty() {
+                names.sort();
+                names.dedup();
                 return names;
             }
         }
@@ -993,6 +1091,23 @@ pub fn extract_export_names(content: &str) -> Vec<String> {
     }
 
     Vec::new()
+}
+
+fn collect_export_names(entries: &[serde_json::Value], names: &mut Vec<String>) {
+    for entry in entries {
+        if let Some(name) = entry.as_str() {
+            names.push(name.to_string());
+            continue;
+        }
+        if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
+            names.push(name.to_string());
+        }
+        for nested_key in &["methods", "static_methods", "instance_methods", "members"] {
+            if let Some(nested) = entry.get(*nested_key).and_then(serde_json::Value::as_array) {
+                collect_export_names(nested, names);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,5 +1224,108 @@ mod tests {
             .join("csp")
             .join("01-overview.md");
         assert!(overview_path.exists());
+    }
+
+    fn passing_similarity() -> crate::SimilarityReport {
+        crate::SimilarityReport {
+            token_similarity: 0.1,
+            name_overlap: 0.1,
+            string_overlap: 0.1,
+            structural_similarity: 0.1,
+            overall_score: 0.1,
+            threshold: 0.7,
+        }
+    }
+
+    #[test]
+    fn validation_fails_when_requested_tests_did_not_execute() {
+        let reasons = validation_failure_reasons(
+            true,
+            &passing_similarity(),
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+        assert!(reasons.iter().any(|reason| reason.contains("tests")));
+    }
+
+    #[test]
+    fn validation_fails_on_test_failures_and_incomplete_api() {
+        let reasons = validation_failure_reasons(
+            true,
+            &passing_similarity(),
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            3,
+            1,
+            0.75,
+            1.0,
+        );
+        assert!(reasons.iter().any(|reason| reason.contains("failed=1")));
+        assert!(reasons.iter().any(|reason| reason.contains("API coverage")));
+    }
+
+    #[test]
+    fn validation_fails_when_similarity_or_syntax_was_not_checked() {
+        let reasons = validation_failure_reasons(
+            false,
+            &passing_similarity(),
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+        assert!(reasons.iter().any(|reason| reason.contains("similarity")));
+        assert!(reasons.iter().any(|reason| reason.contains("syntax")));
+    }
+
+    #[test]
+    fn validation_passes_only_when_all_required_gates_pass() {
+        let reasons = validation_failure_reasons(
+            true,
+            &passing_similarity(),
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            4,
+            0,
+            1.0,
+            1.0,
+        );
+        assert!(reasons.is_empty());
+    }
+
+    #[test]
+    fn extract_export_names_supports_structured_current_csp_schema() {
+        let content = r#"{
+            "exports": [
+                {"name": "Widget", "static_methods": [{"name": "create"}]},
+                {"name": "format"}
+            ]
+        }"#;
+        assert_eq!(
+            extract_export_names(content),
+            vec!["Widget", "create", "format"]
+        );
     }
 }

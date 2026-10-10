@@ -66,13 +66,14 @@ timeout_secs = 120
 
 [isolation]
 # Isolation strategy between Agent A and Agent B.
-# context   — Separate API calls with independent conversation contexts. Default.
-# process   — Separate OS processes with no shared memory.
-# container — Separate Docker containers with no network overlap.
-mode = "context"
+# process   — Separate OS processes; the default.
+# container — Agent B runs in a resource-limited Docker container.
+# context   — Same-process execution; requires allow_unsafe_context = true.
+mode = "process"
+allow_unsafe_context = false
 
 # Docker image for container isolation mode
-docker_image = "alpine:3"
+docker_image = "ghcr.io/phalus-sh/phalus:latest"
 
 # Memory limit for the isolation container
 memory_limit = "256m"
@@ -81,10 +82,10 @@ memory_limit = "256m"
 cpu_limit = "1.0"
 
 # Seconds before the container run is killed
-timeout_secs = 60
+timeout_secs = 7200
 
-# Docker network mode ("none" for full isolation)
-network_mode = "none"
+# Docker network mode. Agent B needs egress to a remote model endpoint.
+network_mode = "bridge"
 
 # Maximum PIDs inside the isolation container
 pids_limit = 64
@@ -114,6 +115,12 @@ run_tests = true
 # Whether to run a syntax check on generated code.
 # Requires the relevant language toolchain.
 syntax_check = true
+
+# Minimum fraction of CSP API names that must appear in the implementation.
+min_api_coverage = 1.0
+
+# Generated code never runs on the host unless explicitly enabled.
+allow_unsafe_local_tests = false
 
 
 [output]
@@ -185,12 +192,13 @@ Controls the LLM provider, model, and API credentials for each agent. Agent A an
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `mode` | string | `context` | `context`, `process`, or `container` |
-| `docker_image` | string | `alpine:3` | Docker image for container mode |
+| `mode` | string | `process` | `process`, `container`, or unsafe `context` |
+| `allow_unsafe_context` | bool | `false` | Required acknowledgement for same-process Agent B |
+| `docker_image` | string | `ghcr.io/phalus-sh/phalus:latest` | Agent B image for container mode; pin a digest in production |
 | `memory_limit` | string | `256m` | Container memory limit |
 | `cpu_limit` | string | `1.0` | Container CPU limit |
-| `timeout_secs` | integer | `60` | Container timeout in seconds |
-| `network_mode` | string | `none` | Docker network mode |
+| `timeout_secs` | integer | `7200` | Isolated Agent B timeout in seconds |
+| `network_mode` | string | `bridge` | Docker network mode; use an egress-controlled network in production |
 | `pids_limit` | integer | `64` | Max PIDs in container |
 
 ### `[limits]`
@@ -208,6 +216,8 @@ Controls the LLM provider, model, and API credentials for each agent. Agent A an
 | `similarity_threshold` | float | `0.70` | Pass/fail cutoff |
 | `run_tests` | bool | `true` | Execute generated tests |
 | `syntax_check` | bool | `true` | Run syntax validation |
+| `min_api_coverage` | float | `1.0` | Minimum API-surface coverage required to pass |
+| `allow_unsafe_local_tests` | bool | `false` | Permit generated tests to run directly on the host |
 
 ### `[output]`
 
@@ -256,6 +266,7 @@ Pattern: `PHALUS_<SECTION>__<KEY>`
 | `PHALUS_LLM__RETRY_INITIAL_BACKOFF_MS` | `llm.retry.initial_backoff_ms` |
 | `PHALUS_LLM__RETRY_TIMEOUT_SECS` | `llm.retry.timeout_secs` |
 | `PHALUS_ISOLATION__MODE` | `isolation.mode` |
+| `PHALUS_ISOLATION__ALLOW_UNSAFE_CONTEXT` | `isolation.allow_unsafe_context` |
 | `PHALUS_ISOLATION__DOCKER_IMAGE` | `isolation.docker_image` |
 | `PHALUS_ISOLATION__MEMORY_LIMIT` | `isolation.memory_limit` |
 | `PHALUS_ISOLATION__CPU_LIMIT` | `isolation.cpu_limit` |
@@ -267,6 +278,8 @@ Pattern: `PHALUS_<SECTION>__<KEY>`
 | `PHALUS_VALIDATION__SIMILARITY_THRESHOLD` | `validation.similarity_threshold` |
 | `PHALUS_VALIDATION__RUN_TESTS` | `validation.run_tests` |
 | `PHALUS_VALIDATION__SYNTAX_CHECK` | `validation.syntax_check` |
+| `PHALUS_VALIDATION__MIN_API_COVERAGE` | `validation.min_api_coverage` |
+| `PHALUS_VALIDATION__ALLOW_UNSAFE_LOCAL_TESTS` | `validation.allow_unsafe_local_tests` |
 | `PHALUS_OUTPUT__DEFAULT_LICENSE` | `output.default_license` |
 | `PHALUS_OUTPUT__OUTPUT_DIR` | `output.output_dir` |
 | `PHALUS_WEB__ENABLED` | `web.enabled` |

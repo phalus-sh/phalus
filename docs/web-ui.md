@@ -130,7 +130,7 @@ Start a clean room job. Returns a `job_id` immediately; the job runs in the back
 {
   "manifest_content": "<raw manifest text>",
   "license": "mit",
-  "isolation": "context"
+  "isolation": "process"
 }
 ```
 
@@ -138,7 +138,7 @@ Start a clean room job. Returns a `job_id` immediately; the job runs in the back
 |-------|----------|---------|-------------|
 | `manifest_content` | Yes | — | Raw manifest text |
 | `license` | No | `mit` | Output license identifier |
-| `isolation` | No | `context` | Isolation mode: `context`, `process`, `container` |
+| `isolation` | No | `process` | Isolation mode: `process`, `container`, or explicitly enabled unsafe `context` |
 
 **Response (200):**
 

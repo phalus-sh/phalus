@@ -44,25 +44,27 @@ impl ActionExecutor for AgentBExecutor {
             } = action
             {
                 let obs = match name.as_str() {
-                    "write_files" => match write_files_to_dir(&self.output_dir, arguments) {
+                    "write_files" => match extract_write_content(arguments)
+                        .and_then(|content| write_files_to_dir(&self.output_dir, &content))
+                    {
                         Ok(files) => {
-                            let write_obs = Observation::tool_result(
-                                "write_files",
-                                format!("Wrote {} file(s): {}", files.len(), files.join(", ")),
-                            )
-                            .with_call_id(call_id.clone());
-                            observations.push(write_obs);
-
-                            // Auto-run check_completeness and check_imports after writing
+                            // Symbiont 1.21 requires exactly one correlated
+                            // observation per authorized call. Fold the
+                            // automatic checks into the write result instead
+                            // of returning uncorrelated synthetic observations.
                             let completeness =
                                 check_completeness_impl(&self.output_dir, &self.api_surface_json);
-                            observations.push(Observation::tool_result(
-                                "check_completeness",
-                                &completeness,
-                            ));
                             let imports = check_imports_impl(&self.output_dir);
-                            observations.push(Observation::tool_result("check_imports", &imports));
-                            continue;
+                            Observation::tool_result(
+                                "write_files",
+                                format!(
+                                    "Wrote {} file(s): {}\nCompleteness: {}\nImports: {}",
+                                    files.len(),
+                                    files.join(", "),
+                                    completeness,
+                                    imports
+                                ),
+                            )
                         }
                         Err(e) => Observation::tool_error("write_files", e),
                     },
@@ -97,7 +99,8 @@ impl ActionExecutor for AgentBExecutor {
                             "description": "File content in ===FILE: path===...===END_FILE=== format"
                         }
                     },
-                    "required": ["content"]
+                    "required": ["content"],
+                    "additionalProperties": false
                 }),
             },
             ToolDefinition {
@@ -106,6 +109,7 @@ impl ActionExecutor for AgentBExecutor {
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
                 }),
             },
             ToolDefinition {
@@ -114,10 +118,21 @@ impl ActionExecutor for AgentBExecutor {
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
                 }),
             },
         ]
     }
+}
+
+fn extract_write_content(arguments: &str) -> Result<String, String> {
+    let parsed: serde_json::Value = serde_json::from_str(arguments)
+        .map_err(|e| format!("write_files arguments must be valid JSON: {e}"))?;
+    parsed
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "write_files requires a string 'content' field".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -126,7 +141,8 @@ impl ActionExecutor for AgentBExecutor {
 
 /// Parse `===FILE: path===...===END_FILE===` delimited content and write files.
 ///
-/// Returns the list of relative paths written, or an error if a path contains `..`.
+/// Returns the list of relative paths written, or an error if a path is not a
+/// normal relative path contained by `output_dir`.
 pub fn write_files_to_dir(output_dir: &Path, content: &str) -> Result<Vec<String>, String> {
     let mut files_written = Vec::new();
     let mut current_path: Option<String> = None;
@@ -139,9 +155,7 @@ pub fn write_files_to_dir(output_dir: &Path, content: &str) -> Result<Vec<String
                 flush_file(output_dir, path, &current_content, &mut files_written)?;
             }
             let path = rest.trim_end_matches('=').trim().to_string();
-            if path.contains("..") {
-                return Err(format!("Path traversal rejected: {path}"));
-            }
+            validate_relative_path(&path)?;
             current_path = Some(path);
             current_content.clear();
         } else if line.starts_with("===END_FILE===") {
@@ -163,7 +177,27 @@ pub fn write_files_to_dir(output_dir: &Path, content: &str) -> Result<Vec<String
         flush_file(output_dir, path, &current_content, &mut files_written)?;
     }
 
+    if files_written.is_empty() {
+        return Err("write_files contained no file blocks".to_string());
+    }
+
     Ok(files_written)
+}
+
+fn validate_relative_path(path: &str) -> Result<(), String> {
+    use std::path::Component;
+
+    let candidate = Path::new(path);
+    if path.is_empty() || candidate.is_absolute() || path.contains('\\') {
+        return Err(format!("Path traversal rejected: {path}"));
+    }
+    if candidate
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("Path traversal rejected: {path}"));
+    }
+    Ok(())
 }
 
 fn flush_file(
@@ -172,10 +206,23 @@ fn flush_file(
     content: &str,
     written: &mut Vec<String>,
 ) -> Result<(), String> {
+    validate_relative_path(rel_path)?;
+    let canonical_output = output_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve output directory: {e}"))?;
     let full = output_dir.join(rel_path);
     if let Some(parent) = full.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create dir for {rel_path}: {e}"))?;
+        let canonical_parent = parent
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve parent for {rel_path}: {e}"))?;
+        if !canonical_parent.starts_with(&canonical_output) {
+            return Err(format!("Path traversal rejected: {rel_path}"));
+        }
+    }
+    if std::fs::symlink_metadata(&full).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(format!("Symlink target rejected: {rel_path}"));
     }
     std::fs::write(&full, content).map_err(|e| format!("Failed to write {rel_path}: {e}"))?;
     written.push(rel_path.to_string());
@@ -446,6 +493,37 @@ module.exports = {};
         let result = write_files_to_dir(tmp.path(), content);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Path traversal rejected"));
+    }
+
+    #[test]
+    fn test_write_files_rejects_absolute_path() {
+        let tmp = TempDir::new().unwrap();
+        let content = "===FILE: /tmp/phalus-escape===\nescape\n===END_FILE===";
+        let error = write_files_to_dir(tmp.path(), content).unwrap_err();
+        assert!(error.contains("Path traversal rejected"));
+    }
+
+    #[test]
+    fn test_write_tool_requires_json_content_argument() {
+        assert!(extract_write_content("===FILE: index.js===").is_err());
+        assert_eq!(
+            extract_write_content(r#"{"content":"files"}"#).unwrap(),
+            "files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_files_rejects_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let output = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        symlink(outside.path(), output.path().join("linked")).unwrap();
+        let content = "===FILE: linked/escape.js===\nescape\n===END_FILE===";
+        let error = write_files_to_dir(output.path(), content).unwrap_err();
+        assert!(error.contains("Path traversal rejected"));
+        assert!(!outside.path().join("escape.js").exists());
     }
 
     #[test]

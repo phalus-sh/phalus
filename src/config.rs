@@ -101,6 +101,8 @@ impl std::fmt::Debug for LlmConfig {
 #[serde(default)]
 pub struct IsolationConfig {
     pub mode: String,
+    /// Explicit acknowledgement required before Agent B may run in-process.
+    pub allow_unsafe_context: bool,
     /// Docker image used when isolation mode is "container"
     pub docker_image: String,
     /// Memory limit for the isolation container (e.g. "256m")
@@ -118,12 +120,13 @@ pub struct IsolationConfig {
 impl Default for IsolationConfig {
     fn default() -> Self {
         Self {
-            mode: "context".to_string(),
-            docker_image: "alpine:3".to_string(),
+            mode: "process".to_string(),
+            allow_unsafe_context: false,
+            docker_image: "ghcr.io/phalus-sh/phalus:latest".to_string(),
             memory_limit: "256m".to_string(),
             cpu_limit: "1.0".to_string(),
-            timeout_secs: 60,
-            network_mode: "none".to_string(),
+            timeout_secs: 7200,
+            network_mode: "bridge".to_string(),
             pids_limit: 64,
         }
     }
@@ -153,6 +156,11 @@ pub struct ValidationConfig {
     pub similarity_threshold: f64,
     pub run_tests: bool,
     pub syntax_check: bool,
+    /// Minimum fraction of the documented API surface that must be present.
+    pub min_api_coverage: f64,
+    /// Permit generated tests to execute directly on the host when Docker is unavailable.
+    /// This is disabled by default because generated code is untrusted.
+    pub allow_unsafe_local_tests: bool,
 }
 
 impl Default for ValidationConfig {
@@ -161,6 +169,8 @@ impl Default for ValidationConfig {
             similarity_threshold: 0.70,
             run_tests: true,
             syntax_check: true,
+            min_api_coverage: 1.0,
+            allow_unsafe_local_tests: false,
         }
     }
 }
@@ -355,6 +365,11 @@ fn apply_llm_override(cfg: &mut LlmConfig, field: &str, value: &str) {
 fn apply_isolation_override(cfg: &mut IsolationConfig, field: &str, value: &str) {
     match field {
         "mode" => cfg.mode = value.to_string(),
+        "allow_unsafe_context" => {
+            if let Ok(v) = value.parse() {
+                cfg.allow_unsafe_context = v;
+            }
+        }
         "docker_image" => cfg.docker_image = value.to_string(),
         "memory_limit" => cfg.memory_limit = value.to_string(),
         "cpu_limit" => cfg.cpu_limit = value.to_string(),
@@ -409,6 +424,16 @@ fn apply_validation_override(cfg: &mut ValidationConfig, field: &str, value: &st
         "syntax_check" => {
             if let Ok(v) = value.parse() {
                 cfg.syntax_check = v;
+            }
+        }
+        "min_api_coverage" => {
+            if let Ok(v) = value.parse() {
+                cfg.min_api_coverage = v;
+            }
+        }
+        "allow_unsafe_local_tests" => {
+            if let Ok(v) = value.parse() {
+                cfg.allow_unsafe_local_tests = v;
             }
         }
         _ => {}

@@ -19,7 +19,7 @@ use symbi_runtime::reasoning::context_manager::DefaultContextManager;
 use symbi_runtime::reasoning::conversation::{Conversation, ConversationMessage};
 use symbi_runtime::reasoning::executor::ActionExecutor;
 use symbi_runtime::reasoning::loop_types::{LoopConfig, RecoveryStrategy, TerminationReason};
-use symbi_runtime::reasoning::policy_bridge::DefaultPolicyGate;
+use symbi_runtime::reasoning::policy_bridge::ToolFilterPolicyGate;
 use symbi_runtime::reasoning::reasoning_loop::ReasoningLoopRunner;
 use symbi_runtime::types::AgentId;
 
@@ -84,17 +84,44 @@ pub async fn run_agent_b_loop(
     // 6. Get tool definitions before moving executor into runner
     let tool_defs = executor.tool_definitions();
 
-    // 7. Build the reasoning loop runner with progress journal
+    // 7. Build the reasoning loop runner with a durable signed journal and
+    // a progress adapter. Symbiont 1.21 requires explicit protected storage
+    // for production reasoning entry points.
     let max_iterations: u32 = 10;
-    let journal = Arc::new(ProgressJournalWriter::new(
-        csp.package_name.clone(),
-        max_iterations,
-        progress_tx,
-    ));
+    let agent_id = AgentId::new();
+    let progress_journal =
+        ProgressJournalWriter::new(csp.package_name.clone(), max_iterations, progress_tx);
+    #[cfg(unix)]
+    let progress_journal = {
+        let (durable, audit_reference) =
+            symbi_runtime::reasoning::run_audit::open_run_journal(&pkg_dir, agent_id)
+                .await
+                .map_err(|error| anyhow::anyhow!("failed to open protected journal: {error}"))?;
+        let relative_path = audit_reference
+            .path
+            .strip_prefix(&pkg_dir)
+            .unwrap_or(&audit_reference.path);
+        let reference_path = pkg_dir.join(".cleanroom").join("symbiont-audit.json");
+        std::fs::create_dir_all(reference_path.parent().unwrap_or(&pkg_dir))?;
+        std::fs::write(
+            &reference_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "run_id": audit_reference.run_id,
+                "journal": relative_path,
+                "public_key": audit_reference.public_key,
+            }))?,
+        )?;
+        progress_journal.with_durable(durable)
+    };
+    let journal = Arc::new(progress_journal);
     let runner = ReasoningLoopRunner::builder()
         .provider(provider as Arc<dyn symbi_runtime::reasoning::inference::InferenceProvider>)
         .executor(executor as Arc<dyn ActionExecutor>)
-        .policy_gate(Arc::new(DefaultPolicyGate::permissive()) as _)
+        .policy_gate(Arc::new(ToolFilterPolicyGate::allow(&[
+            "write_files",
+            "check_completeness",
+            "check_imports",
+        ])) as _)
         .context_manager(Arc::new(DefaultContextManager::default()) as _)
         .circuit_breakers(Arc::new(CircuitBreakerRegistry::default()))
         .journal(journal as _)
@@ -125,20 +152,22 @@ pub async fn run_agent_b_loop(
     // 9. Configure loop
     let loop_config = LoopConfig {
         max_iterations,
-        max_total_tokens: config.llm.agent_b_max_tokens * 10,
+        max_total_tokens: config.llm.agent_b_max_tokens.saturating_mul(10),
         timeout: Duration::from_secs(config.llm.retry.timeout_secs * 10),
         tool_timeout: Duration::from_secs(30),
         max_concurrent_tools: 1,
         context_token_budget: 64_000,
+        temperature: 0.0,
+        max_output_tokens: config.llm.agent_b_max_tokens,
         tool_definitions: tool_defs,
         default_recovery: RecoveryStrategy::Retry {
             max_attempts: 2,
             base_delay: Duration::from_secs(1),
         },
+        ..LoopConfig::default()
     };
 
     // 10. Run the loop
-    let agent_id = AgentId::new();
     info!(
         package = %csp.package_name,
         "Starting Agent B reasoning loop"
@@ -155,8 +184,18 @@ pub async fn run_agent_b_loop(
     );
 
     // 12. Check for errors
-    if let TerminationReason::Error { message } = &result.termination_reason {
-        bail!("Agent B loop failed: {message}");
+    match &result.termination_reason {
+        TerminationReason::Completed => {}
+        TerminationReason::Error { message } => bail!("Agent B loop failed: {message}"),
+        TerminationReason::PolicyDenial { reason } => {
+            bail!("Agent B loop was denied by policy: {reason}")
+        }
+        TerminationReason::UnconfirmedEffects => {
+            bail!("Agent B loop stopped with unconfirmed tool effects")
+        }
+        TerminationReason::MaxIterations => bail!("Agent B loop exceeded its iteration limit"),
+        TerminationReason::MaxTokens => bail!("Agent B loop exhausted its token budget"),
+        TerminationReason::Timeout => bail!("Agent B loop timed out"),
     }
 
     // 13. Collect files from pkg_dir
@@ -169,6 +208,7 @@ pub async fn run_agent_b_loop(
 
     if files.is_empty() {
         warn!("Agent B loop produced no files");
+        bail!("Agent B loop completed without producing any files");
     }
 
     info!(file_count = files.len(), "Collected generated files");

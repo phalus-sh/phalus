@@ -1050,7 +1050,7 @@ function startJob() {
   fetch('/api/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ manifest_content: jobManifest, license: license, isolation: 'context', resume: resume })
+    body: JSON.stringify({ manifest_content: jobManifest, license: license, isolation: 'process', resume: resume })
   }).then(function(r) {
     if (!r.ok) return r.json().catch(function() { return { error: 'unknown' }; }).then(function(err) { throw new Error(err.error || r.statusText); });
     return r.json();

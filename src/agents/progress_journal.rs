@@ -5,6 +5,7 @@
 //! that the web UI / CLI can consume via the broadcast channel.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use symbi_runtime::reasoning::loop_types::{
     JournalEntry, JournalError, JournalWriter, LoopEvent, TerminationReason,
@@ -20,6 +21,7 @@ pub struct ProgressJournalWriter {
     max_iterations: u32,
     tx: Option<broadcast::Sender<ProgressEvent>>,
     sequence: AtomicU64,
+    durable: Option<Arc<dyn JournalWriter>>,
 }
 
 impl ProgressJournalWriter {
@@ -37,7 +39,14 @@ impl ProgressJournalWriter {
             max_iterations,
             tx,
             sequence: AtomicU64::new(0),
+            durable: None,
         }
+    }
+
+    /// Persist entries to a protected journal before publishing UI progress.
+    pub fn with_durable(mut self, durable: Arc<dyn JournalWriter>) -> Self {
+        self.durable = Some(durable);
+        self
     }
 
     /// Convert a [`LoopEvent`] into a human-readable detail string.
@@ -87,6 +96,7 @@ impl ProgressJournalWriter {
                     TerminationReason::MaxIterations => "max iterations reached",
                     TerminationReason::MaxTokens => "token budget exhausted",
                     TerminationReason::Timeout => "timeout",
+                    TerminationReason::UnconfirmedEffects => "unconfirmed tool effects",
                     TerminationReason::PolicyDenial { reason } => reason.as_str(),
                     TerminationReason::Error { message } => message.as_str(),
                 };
@@ -106,8 +116,18 @@ impl ProgressJournalWriter {
 
 #[async_trait::async_trait]
 impl JournalWriter for ProgressJournalWriter {
+    fn audit_reference(&self) -> Option<symbi_runtime::reasoning::run_audit::RunAuditReference> {
+        self.durable
+            .as_ref()
+            .and_then(|journal| journal.audit_reference())
+    }
+
     async fn append(&self, entry: JournalEntry) -> Result<(), JournalError> {
-        self.sequence.fetch_add(1, Ordering::Relaxed);
+        if let Some(durable) = &self.durable {
+            durable.append(entry.clone()).await?;
+        } else {
+            self.sequence.fetch_add(1, Ordering::Relaxed);
+        }
 
         if let Some(tx) = &self.tx {
             let detail = Self::detail_for_event(&entry.event);
@@ -125,7 +145,11 @@ impl JournalWriter for ProgressJournalWriter {
     }
 
     async fn next_sequence(&self) -> u64 {
-        self.sequence.load(Ordering::Relaxed)
+        if let Some(durable) = &self.durable {
+            durable.next_sequence().await
+        } else {
+            self.sequence.load(Ordering::Relaxed)
+        }
     }
 }
 
@@ -155,6 +179,7 @@ mod tests {
             LoopEvent::Started {
                 agent_id: AgentId::new(),
                 config: Box::new(LoopConfig::default()),
+                execution_context: Default::default(),
             },
         );
 
@@ -185,6 +210,7 @@ mod tests {
             LoopEvent::Started {
                 agent_id: AgentId::new(),
                 config: Box::new(LoopConfig::default()),
+                execution_context: Default::default(),
             },
         );
         // Should not panic.

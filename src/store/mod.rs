@@ -73,7 +73,7 @@ pub fn list_all() -> Result<Vec<ScanResult>> {
         }
     }
 
-    results.sort_by(|a, b| b.scanned_at.cmp(&a.scanned_at));
+    results.sort_by_key(|result| std::cmp::Reverse(result.scanned_at));
     Ok(results)
 }
 

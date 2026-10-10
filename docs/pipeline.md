@@ -144,11 +144,12 @@ Every crossing is logged as a `firewall_crossing` audit event containing:
 
 | Mode | Description |
 |------|-------------|
-| `context` | Agent A and Agent B are separate LLM API calls with independent conversation contexts. Default. |
-| `process` | Agent A and Agent B run in separate OS processes with no shared memory. |
-| `container` | Agent A and Agent B run in isolated Docker containers with no network overlap. |
+| `process` | Agent B runs in a separate OS process and receives only the CSP, license, its own model configuration, and its own credential. Default. |
+| `container` | Agent B runs as the non-interactive worker in the configured Docker image with a read-only root filesystem, dropped capabilities, resource limits, and only its request/output mounts. |
+| `context` | Same-process compatibility mode. Disabled unless `allow_unsafe_context = true`. |
 
 The isolation mode is set via `--isolation` on the CLI or `isolation.mode` in `config.toml`.
+Isolation failures are fatal; PHALUS never silently downgrades to a weaker mode.
 
 ---
 
@@ -169,7 +170,7 @@ Agent B is explicitly free to choose any internal implementation approach. The s
 
 If `--target-lang` is specified, Agent B receives an additional instruction to implement in the target language (e.g. Rust, Go, Python, TypeScript) rather than the original package's language. This forces structural divergence because the language itself changes the implementation shape.
 
-An `implementation_generated` audit event records the SHA-256 hash of every generated file and the prompt hash.
+An `implementation_generated` audit event records the SHA-256 hash of every generated file, the prompt hash, and the signed Symbiont journal hash.
 
 ---
 
@@ -196,7 +197,11 @@ The similarity check fetches the original package source code **for the validato
 | `string_overlap` | Overlap of string literals |
 | `overall_score` | Combined score used for the threshold check |
 
-The verdict is `PASS` if `overall_score` is at or below the configured `similarity_threshold` (default 0.70) **and** the license check passes **and** the syntax check passes.
+The verdict is `PASS` only when the original-source similarity check actually
+runs and stays below the threshold, the license and syntax checks pass,
+sandboxed generated tests execute without failures, and API coverage meets
+`validation.min_api_coverage`. Missing tools, source, tests, or sandbox support
+fail closed. Host test execution requires `allow_unsafe_local_tests = true`.
 
 A `validation_completed` audit event records all scores and the verdict. The full report is written to `<output-dir>/<package>/validation.json`.
 
@@ -206,7 +211,7 @@ A `validation_completed` audit event records all scores and the verdict. The ful
 
 The pipeline can be split into two independent steps, allowing human review or programmatic modification of the CSP between Agent A and Agent B:
 
-1. **`--dry-run`** runs stages 1–5 (manifest parsing through firewall crossing) and writes the CSP to disk. Agent B is not invoked.
+1. **`--dry-run`** runs Agent A and writes the CSP to disk. No Agent B boundary is claimed because Agent B is not invoked.
 2. **`phalus build`** runs stage 6 (Agent B) from an existing CSP on disk, without re-running Agent A.
 
 This split is useful for:

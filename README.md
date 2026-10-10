@@ -149,7 +149,8 @@ Manifest → Registry Resolver → Doc Fetcher → Agent A (Analyzer)
 3. **Agent B** uses a [symbiont](https://github.com/thirdkeyai/symbiont) ORGA reasoning loop (Observe-Reason-Gate-Act) to iteratively implement the package. It writes files, checks API surface completeness, resolves missing imports, and repeats until the implementation is complete.
 4. The **Validator** checks syntax, runs tests, scores similarity against the original, and flags anything above threshold.
 
-Every step is recorded in an append-only audit trail.
+Every step is recorded in a hash-chained audit trail. Agent B additionally
+writes a signed, per-run Symbiont journal.
 
 ## Configuration
 
@@ -174,12 +175,13 @@ initial_backoff_ms = 500
 timeout_secs = 600
 
 [isolation]
-mode = "context"    # context | process | container
-docker_image = "alpine:3"
+mode = "process"    # process (default) | container | context (unsafe opt-in)
+allow_unsafe_context = false
+docker_image = "ghcr.io/phalus-sh/phalus:latest"
 memory_limit = "256m"
 cpu_limit = "1.0"
-timeout_secs = 60
-network_mode = "none"
+timeout_secs = 7200
+network_mode = "bridge"
 pids_limit = 64
 
 [limits]
@@ -191,6 +193,8 @@ concurrency = 3
 similarity_threshold = 0.70
 run_tests = true
 syntax_check = true
+min_api_coverage = 1.0
+allow_unsafe_local_tests = false
 
 [output]
 default_license = "mit"

@@ -109,7 +109,7 @@ impl InferenceProvider for PhalusInferenceProvider {
             tool_calls.push(ToolCallRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: "write_files".into(),
-                arguments: response_text.clone(),
+                arguments: serde_json::json!({ "content": response_text }).to_string(),
             });
         }
 

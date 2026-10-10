@@ -188,7 +188,7 @@ async fn create_job(
     let tx = state.progress_tx.clone();
     let job_id_clone = job_id.clone();
     let license = req.license.unwrap_or_else(|| "mit".to_string());
-    let isolation = req.isolation.unwrap_or_else(|| "context".to_string());
+    let isolation = req.isolation.unwrap_or_else(|| "process".to_string());
     let resume = req.resume;
 
     // Spawn background task to process packages via the real pipeline

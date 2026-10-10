@@ -149,12 +149,20 @@ pub enum Verdict {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidationReport {
     pub package: PackageMetadata,
+    #[serde(default)]
+    pub syntax_checked: bool,
     pub syntax_ok: bool,
+    #[serde(default)]
+    pub tests_executed: bool,
     pub tests_passed: u32,
     pub tests_failed: u32,
     pub api_coverage: f64,
     pub license_ok: bool,
+    #[serde(default)]
+    pub similarity_checked: bool,
     pub similarity: SimilarityReport,
+    #[serde(default)]
+    pub failure_reasons: Vec<String>,
     pub verdict: Verdict,
 }
 
