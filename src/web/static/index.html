@@ -823,9 +823,8 @@ tabBtns.forEach(function(btn) {
 // UTILITIES
 // =================================================================
 function escapeHtml(s) {
-  var div = document.createElement('div');
-  div.textContent = s;
-  return div.innerHTML;
+  // Escapes quotes too, so the result is safe in attribute values.
+  return String(s).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; });
 }
 
 function setStatus(msg, kind) {
@@ -1287,7 +1286,7 @@ function renderScanTable() {
       '<td style="color:var(--muted);">' + escapeHtml(p.version || '') + '</td>' +
       '<td><span class="eco-badge">' + escapeHtml(p.ecosystem || '') + '</span></td>' +
       '<td class="license-cell">' + escapeHtml(p.spdx_license || p.raw_license || '—') + '</td>' +
-      '<td><span class="class-' + cls + '">' + escapeHtml(cls) + '</span></td>' +
+      '<td><span class="class-' + escapeHtml(cls) + '">' + escapeHtml(cls) + '</span></td>' +
       '</tr>';
   }
 
