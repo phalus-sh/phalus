@@ -81,6 +81,9 @@ enum Commands {
         isolation: String,
         #[arg(long, default_value_t = 0.70)]
         similarity_threshold: f64,
+        /// Run Agent A only: produce the CSP, skip Agent B and validation
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         verbose: bool,
     },
@@ -729,6 +732,7 @@ async fn main() -> Result<()> {
             target_lang,
             isolation,
             similarity_threshold,
+            dry_run,
             verbose,
         } => {
             if verbose {
@@ -742,7 +746,7 @@ async fn main() -> Result<()> {
                 isolation_mode: isolation,
                 similarity_threshold,
                 concurrency: 1,
-                dry_run: false,
+                dry_run,
                 resume: false,
             };
             cmd_run_one(package, config).await

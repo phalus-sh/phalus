@@ -449,7 +449,17 @@ pub async fn run_package(
         };
     }
 
-    let target_lang = resolve_target_lang(&config.target_lang);
+    let target_lang = match resolve_target_lang(&config.target_lang) {
+        // Tell Agent B the source ecosystem's language; npm stays `Same`
+        // because JavaScript is the builder prompt's default.
+        TargetLanguage::Same => match metadata.ecosystem {
+            Ecosystem::Npm => TargetLanguage::Same,
+            Ecosystem::PyPI => TargetLanguage::Python,
+            Ecosystem::Crates => TargetLanguage::Rust,
+            Ecosystem::Go => TargetLanguage::Go,
+        },
+        lang => lang,
+    };
 
     tracing::info!("[{}] Running Agent B (builder)...", name);
     emit_progress(
@@ -1025,13 +1035,27 @@ fn extract_function_names(code: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in code.lines() {
         let trimmed = line.trim();
-        // JS: function foo(
-        if let Some(rest) = trimmed.strip_prefix("function ") {
-            if let Some(name) = rest.split('(').next() {
-                let name = name.trim();
-                if !name.is_empty() {
-                    names.push(name.to_string());
-                }
+        // `function foo(` (JS/TS), `def foo(` (Python), `fn foo(` (Rust),
+        // `func foo(` / `func (r T) foo(` (Go), with any leading modifiers.
+        // ponytail: line-based keyword match, not a parser; swap in tree-sitter
+        // if arrow functions or multi-line signatures need to count.
+        let mut tokens = trimmed.split_whitespace();
+        if tokens.any(|t| matches!(t, "function" | "def" | "fn" | "func")) {
+            let mut rest = tokens.collect::<Vec<_>>().join(" ");
+            if rest.starts_with('(') {
+                // Go method receiver.
+                rest = rest
+                    .split_once(')')
+                    .map_or("", |(_, r)| r)
+                    .trim()
+                    .to_string();
+            }
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                names.push(name);
             }
         }
         // module.exports.foo or exports.foo
@@ -1069,8 +1093,10 @@ pub fn extract_export_names(content: &str) -> Vec<String> {
 
     // Try well-known array keys first. Current CSPs describe exports as
     // objects with a `name` field; older CSPs used plain strings.
+    let mut has_export_list = false;
     for key in &["functions", "methods", "exports"] {
         if let Some(arr) = value.get(key).and_then(|v| v.as_array()) {
+            has_export_list = true;
             let mut names = Vec::new();
             collect_export_names(arr, &mut names);
             if !names.is_empty() {
@@ -1079,6 +1105,11 @@ pub fn extract_export_names(content: &str) -> Vec<String> {
                 return names;
             }
         }
+    }
+
+    // An explicitly empty export list means "no exports", not "guess from keys".
+    if has_export_list {
+        return Vec::new();
     }
 
     // Fallback: use top-level object keys (excluding metadata-like keys).
@@ -1313,6 +1344,24 @@ mod tests {
             1.0,
         );
         assert!(reasons.is_empty());
+    }
+
+    #[test]
+    fn extract_export_names_empty_list_means_no_exports() {
+        assert!(extract_export_names(r#"{"exports": []}"#).is_empty());
+        assert_eq!(
+            extract_export_names(r#"{"functions": [], "exports": ["a"]}"#),
+            vec!["a"]
+        );
+    }
+
+    #[test]
+    fn extract_function_names_covers_non_javascript() {
+        let code = "def toposort(data):\n    async def inner():\npub(crate) async fn parse<T>(x: T) {}\nfunc (s *Server) Serve() {}\nfunc main() {}\nexport function render(a) {}\nmodule.exports.helper = 1;";
+        assert_eq!(
+            extract_function_names(code),
+            vec!["Serve", "helper", "inner", "main", "parse", "render", "toposort"]
+        );
     }
 
     #[test]
