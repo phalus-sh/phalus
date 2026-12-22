@@ -87,18 +87,16 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${{ github.event.release.tag_name }}" >> $GITHUB_OUTPUT
-          fi
+        env:
+          TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: echo "version=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           ARCHIVE="phalus-${VERSION}-${{ matrix.target }}.tar.gz"
           mkdir -p staging
           cp target/${{ matrix.target }}/release/phalus staging/
@@ -111,8 +109,9 @@ jobs:
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
           ARCHIVE="phalus-${VERSION}-${{ matrix.target }}.zip"
           mkdir -p staging
           cp target/${{ matrix.target }}/release/phalus.exe staging/
@@ -165,12 +164,9 @@ jobs:
 
       - name: Determine tag
         id: tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${{ github.event.release.tag_name }}" >> $GITHUB_OUTPUT
-          fi
+        env:
+          TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2

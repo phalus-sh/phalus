@@ -23,6 +23,14 @@ pub fn scans_dir() -> Result<PathBuf> {
 }
 
 fn scan_path(id: &str) -> Result<PathBuf> {
+    // IDs reach here from URL paths; keep them from escaping the scans directory.
+    anyhow::ensure!(
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "invalid scan id"
+    );
     Ok(scans_dir()?.join(format!("{}.json", id)))
 }
 

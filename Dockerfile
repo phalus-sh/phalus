@@ -1,8 +1,8 @@
 # Phalus - Multi-stage Rust build with cargo-chef for dependency caching
-FROM rust:1.88-slim-bookworm AS chef
+FROM rust:1.100-slim-bookworm AS chef
 
 # Install build dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
     libssl-dev \
@@ -41,7 +41,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # --- Runtime stage - minimal image ---
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     curl \

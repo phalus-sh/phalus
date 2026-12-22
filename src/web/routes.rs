@@ -368,7 +368,26 @@ async fn download_job(
 // Package-level endpoints
 // ---------------------------------------------------------------------------
 
+/// True if `name` is a relative path made only of normal components, so joining
+/// it onto the output directory cannot escape it (`@scope/pkg` ok, `..` not).
+fn is_safe_package_name(name: &str) -> bool {
+    use std::path::Component;
+    let mut components = std::path::Path::new(name).components().peekable();
+    components.peek().is_some() && components.all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn bad_package_name() -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": "invalid package name"})),
+    )
+        .into_response()
+}
+
 async fn get_package_csp(Path(name): Path<String>) -> impl IntoResponse {
+    if !is_safe_package_name(&name) {
+        return bad_package_name();
+    }
     let manifest_path = PathBuf::from("./phalus-output")
         .join(&name)
         .join(".cleanroom")
@@ -422,6 +441,9 @@ async fn get_package_audit(Path(name): Path<String>) -> impl IntoResponse {
 }
 
 async fn get_package_code(Path(name): Path<String>) -> impl IntoResponse {
+    if !is_safe_package_name(&name) {
+        return bad_package_name();
+    }
     let pkg_dir = PathBuf::from("./phalus-output").join(&name);
 
     if !pkg_dir.exists() {
@@ -662,5 +684,20 @@ async fn list_licenses(State(_state): State<Arc<AppState>>) -> impl IntoResponse
             Json(serde_json::json!({"error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_package_name;
+
+    #[test]
+    fn package_name_cannot_escape_output_dir() {
+        for ok in ["left-pad", "@scope/pkg"] {
+            assert!(is_safe_package_name(ok), "{ok}");
+        }
+        for bad in ["", "..", "../etc", "a/../../b", "/etc/passwd", "."] {
+            assert!(!is_safe_package_name(bad), "{bad}");
+        }
     }
 }

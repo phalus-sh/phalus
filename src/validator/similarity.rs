@@ -257,7 +257,7 @@ fn extract_from_zip(bytes: &[u8], extensions: &[&str]) -> Option<String> {
     let mut source = String::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).ok()?;
-        if !entry.is_file() || !is_source_path(entry.name(), extensions) {
+        if !entry.is_file() || !entry.name().is_ok_and(|n| is_source_path(&n, extensions)) {
             continue;
         }
         if entry.size() as usize > MAX_SOURCE_BYTES.saturating_sub(source.len()) {

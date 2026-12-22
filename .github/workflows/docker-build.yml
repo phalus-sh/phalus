@@ -80,10 +80,10 @@ jobs:
     - name: Sign image with cosign
       if: github.event_name != 'pull_request'
       run: |
-        images="${{ steps.meta.outputs.tags }}"
-        for image in ${images//,/ }; do
+        for image in ${IMAGES//,/ }; do
           echo "Signing image: $image"
           cosign sign --yes "$image"
         done
       env:
+        IMAGES: ${{ steps.meta.outputs.tags }}
         COSIGN_EXPERIMENTAL: "1"
