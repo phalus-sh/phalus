@@ -94,8 +94,8 @@ impl InferenceProvider for PhalusInferenceProvider {
 
         // Call the underlying provider.
         let provider = self.provider.lock().await;
-        let response_text = provider
-            .complete(&system_prompt, &user_prompt, options.max_tokens)
+        let (response_text, reported) = provider
+            .complete_with_usage(&system_prompt, &user_prompt, options.max_tokens)
             .await
             .map_err(|e| InferenceError::Provider(e.to_string()))?;
         drop(provider);
@@ -126,7 +126,11 @@ impl InferenceProvider for PhalusInferenceProvider {
             content,
             tool_calls,
             finish_reason,
-            usage: Usage::default(),
+            usage: Usage {
+                prompt_tokens: reported.input_tokens,
+                completion_tokens: reported.output_tokens,
+                total_tokens: reported.input_tokens.saturating_add(reported.output_tokens),
+            },
             model: self.model_name.clone(),
         })
     }

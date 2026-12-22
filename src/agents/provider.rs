@@ -74,6 +74,16 @@ struct OpenAiRequest {
 #[derive(Debug, Deserialize)]
 struct OpenAiResponse {
     choices: Vec<OpenAiChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiUsage {
+    #[serde(default)]
+    prompt_tokens: u32,
+    #[serde(default)]
+    completion_tokens: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +109,23 @@ struct ChatMessage {
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
     content: Vec<ContentBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: u32,
+    #[serde(default)]
+    output_tokens: u32,
+}
+
+/// Token usage reported by the provider. Zero when the provider reported none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +175,19 @@ impl LlmProvider {
         user_prompt: &str,
         max_tokens: u32,
     ) -> Result<String, ProviderError> {
+        self.complete_with_usage(system_prompt, user_prompt, max_tokens)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    /// Like [`complete`](Self::complete), but also returns the token usage
+    /// the provider reported for the successful attempt.
+    pub async fn complete_with_usage(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u32,
+    ) -> Result<(String, TokenUsage), ProviderError> {
         let max_attempts = self.retry.max_retries + 1;
         let mut last_error = String::new();
 
@@ -173,7 +213,7 @@ impl LlmProvider {
             };
 
             match result {
-                Ok(text) => return Ok(text),
+                Ok(out) => return Ok(out),
                 Err(e) => {
                     last_error = e.to_string();
                     if !is_retryable(&e) {
@@ -198,7 +238,7 @@ impl LlmProvider {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: u32,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<(String, TokenUsage), ProviderError> {
         let request = AnthropicRequest {
             model: self.model.clone(),
             max_tokens,
@@ -237,9 +277,14 @@ impl LlmProvider {
         }
 
         let body: AnthropicResponse = resp.json().await.map_err(ProviderError::Http)?;
+        let usage = body.usage.map_or_else(TokenUsage::default, |u| TokenUsage {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+        });
         body.content
             .first()
             .and_then(|c| c.text.clone())
+            .map(|text| (text, usage))
             .ok_or(ProviderError::EmptyResponse)
     }
 
@@ -252,7 +297,7 @@ impl LlmProvider {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: u32,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<(String, TokenUsage), ProviderError> {
         let request = OpenAiRequest {
             model: self.model.clone(),
             max_tokens,
@@ -295,9 +340,14 @@ impl LlmProvider {
         }
 
         let body: OpenAiResponse = resp.json().await.map_err(ProviderError::Http)?;
+        let usage = body.usage.map_or_else(TokenUsage::default, |u| TokenUsage {
+            input_tokens: u.prompt_tokens,
+            output_tokens: u.completion_tokens,
+        });
         body.choices
             .first()
             .and_then(|c| c.message.content.clone())
+            .map(|text| (text, usage))
             .ok_or(ProviderError::EmptyResponse)
     }
 }
@@ -432,6 +482,36 @@ mod tests {
         let provider = make_openai_provider(&server.uri());
         let result = provider.complete("sys", "user", 100).await;
         assert_eq!(result.unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn test_reported_usage_is_returned() {
+        let server = MockServer::start().await;
+        let mut openai = openai_success_body();
+        openai["usage"] = serde_json::json!({"prompt_tokens": 12, "completion_tokens": 8});
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openai))
+            .mount(&server)
+            .await;
+        let mut anthropic = anthropic_success_body();
+        anthropic["usage"] = serde_json::json!({"input_tokens": 5, "output_tokens": 7});
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(anthropic))
+            .mount(&server)
+            .await;
+
+        let (_, usage) = make_openai_provider(&server.uri())
+            .complete_with_usage("sys", "user", 100)
+            .await
+            .unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8));
+        let (_, usage) = make_anthropic_provider(&server.uri())
+            .complete_with_usage("sys", "user", 100)
+            .await
+            .unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (5, 7));
     }
 
     #[tokio::test]
